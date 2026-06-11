@@ -1,0 +1,226 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// 核心行业分类
+enum IndustryType {
+  MANUFACTURING
+  ELDERLY_CARE
+  HOTEL_HOSPITALITY
+}
+
+// 智能体行动方向
+enum ActionDirection {
+  AUTO_RESOLVE      // 自动处理并答复
+  DRAFT_RESPONSE    // 撰写草稿，等待人类确认
+  ESCALATE_TO_HUMAN // 升级给人类处理
+  IGNORE            // 垃圾信息，直接忽略
+}
+
+// AI 员工岗位蓝图 (对应原 Manager)
+model Employee {
+  id                 String                @id @default(cuid())
+  slug               String                @unique // 比如 booking-concierge
+  name               String
+  industry           IndustryType          // 行业分类
+  description        String
+  role               String                // 岗位角色：Developer, CS, Scheduler, etc.
+  riskProfile        String                // Conservative(需人确认), Aggressive(全自动)
+  maxQueueCapacity   Int                   @default(5)
+  customAttributes   String                @default("{}") // 存储性格、灵敏度、审批额度等 JSON
+  authorizedTools    String                @default("[]") // 存储授权执行的 API 工具列表
+  systemPrompt       String                // 岗位核心 Prompt
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  
+  decisions          EmployeeDecision[]
+  activeAssignments  TaskAssignment[]
+  performanceHistory PerformanceSnapshot[]
+  hiringPlans        HiringPlan[]
+  employmentContracts EmploymentContract[]
+  actionLogs         EmployeeActionLog[]
+}
+
+// 雇佣方案 (对应原 PricingPlan)
+model HiringPlan {
+  id          String   @id @default(cuid())
+  employeeId  String
+  name        String
+  billingType String   // "PER_TASK" 或是 "MONTHLY_SUBSCRIBE"
+  amountUsd   Float
+  description String
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId])
+}
+
+// 雇佣合同/订阅 (对应原 Subscription)
+model EmploymentContract {
+  id            String   @id @default(cuid())
+  employeeId    String
+  employerRef   String
+  status        String   // "ACTIVE", "EXPIRED", "PAUSED"
+  startedAt     DateTime @default(now())
+  expiresAt     DateTime?
+  metadata      String?  @default("{}")
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, status])
+}
+
+// 原始任务摄入流水 (对应原 RawIngestion)
+model RawWorkIngestion {
+  id          String    @id @default(cuid())
+  sourceKind  String    // GITHUB_ISSUE, PMS_API, IMAP_EMAIL, IOT_SENSOR
+  externalId  String?   // 外部系统的唯一标识
+  payload     String    // 原始数据包内容
+  fetchedAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  @@index([sourceKind, fetchedAt])
+  @@index([externalId])
+}
+
+// 标准化工作任务 (对应原 Opportunity)
+model WorkTask {
+  id             String             @id @default(cuid())
+  externalKey    String             @unique // 全局唯一外部系统键 (如 pms_order_129)
+  industry       IndustryType
+  sourceKind     String
+  slug           String             @unique
+  title          String
+  description    String?
+  priority       String             @default("NORMAL") // LOW, NORMAL, HIGH, URGENT
+  status         String             @default("PENDING") // PENDING, EXECUTING, COMPLETED, FAILED
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  
+  features       TaskFeature[]
+  decisions      EmployeeDecision[]
+  assignments    TaskAssignment[]
+  deliverables   Deliverable[]
+}
+
+// 任务提取的特征指标 (对应原 Signal)
+model TaskFeature {
+  id            String      @id @default(cuid())
+  taskId        String
+  name          String      // 特征名：urgency_score, guest_frustration, device_criticality
+  value         Float       // 标准化数值 [-1, 1] 或 [0, 1]
+  rationale     String      // 特征提取依据
+  metadata      String?     @default("{}")
+  computedAt    DateTime    @default(now())
+  task          WorkTask    @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, computedAt])
+  @@index([name, computedAt])
+}
+
+// AI 员工的诊断评估决策 (对应原 ManagerDecision)
+model EmployeeDecision {
+  id              String          @id @default(cuid())
+  employeeId      String
+  taskId          String
+  dateKey         String          // 日期标识 (如 2026-06-11)
+  direction       ActionDirection
+  confidenceScore Float           // 置信度分数 [0, 1]
+  suggestedWeight Float           // 建议优先级 [0, 1]
+  rationale       String          // 分析原因
+  metadata        String?         @default("{}")
+  computedAt      DateTime        @default(now())
+  employee        Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  task            WorkTask        @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, taskId, dateKey])
+  @@index([employeeId, computedAt])
+  @@index([taskId, computedAt])
+}
+
+// 队列指派记录 (对应原 Position)
+model TaskAssignment {
+  id            String   @id @default(cuid())
+  employeeId    String
+  taskId        String
+  assignedAt    DateTime @default(now())
+  priorityScore Float
+  status        String   // "IN_PROGRESS", "COMPLETED", "FAILED"
+  note          String?
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  task          WorkTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, taskId])
+  @@index([taskId])
+}
+
+// 员工工作效能分析快照 (对应原 PerformanceSnapshot)
+model PerformanceSnapshot {
+  id                 String   @id @default(cuid())
+  employeeId         String
+  dateKey            String
+  tasksCompleted     Int
+  averageResponseMs  Float
+  satisfactionRate   Float    // 正确率 [0, 1]
+  sharpeRatioEquivalent Float // 稳定性系数
+  totalCostSavedUsd  Float
+  metadata           String?  @default("{}")
+  computedAt         DateTime @default(now())
+  employee           Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, dateKey])
+  @@index([employeeId, computedAt])
+}
+
+// 任务交付成果 (对应原 Memo)
+model Deliverable {
+  id            String      @id @default(cuid())
+  taskId        String
+  title         String
+  summary       String
+  content       String      // 具体交付物（代码、答复内容等）
+  isEncrypted   Boolean     @default(true) // 生产环境：是否需解锁发布
+  accessTier    String      @default("premium")
+  generatedBy   String      @default("deepseek-r1")
+  createdAt     DateTime    @default(now())
+  task          WorkTask    @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  unlocks       PaymentUnlock[]
+
+  @@index([taskId, createdAt])
+}
+
+// 可插拔支付解锁表 (对应原 MemoUnlock)
+model PaymentUnlock {
+  id            String      @id @default(cuid())
+  deliverableId String
+  paymentMethod String      // "STRIPE", "TRON_USDT", "ALIPAY"
+  txHash        String      @unique // 交易号或会话 ID
+  fromAddress   String      // 付款主体
+  amountPaid    Float       // 支付金额（美元等值）
+  status        String      // "VERIFIED", "FAILED"
+  createdAt     DateTime    @default(now())
+  metadata      String?     @default("{}")
+  deliverable   Deliverable @relation(fields: [deliverableId], references: [id], onDelete: Cascade)
+
+  @@index([deliverableId, status])
+}
+
+// 工具执行动作日志表（新增）
+model EmployeeActionLog {
+  id           String    @id @default(cuid())
+  employeeId   String
+  taskId       String
+  toolName     String    // 调用的 API 名称 (如 send_email)
+  inputParams  String    // JSON 输入参数
+  outputResult String    // JSON 输出返回值
+  status       String    // "SUCCESS", "FAILED"
+  executedAt   DateTime  @default(now())
+  
+  employee     Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+}
